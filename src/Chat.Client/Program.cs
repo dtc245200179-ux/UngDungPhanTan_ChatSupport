@@ -1,5 +1,6 @@
 ﻿using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 
 Console.OutputEncoding = System.Text.Encoding.UTF8;
@@ -9,8 +10,30 @@ var apiBaseUrl = args.Length > 0 ? args[0] : "http://localhost:5111";
 using var http = new HttpClient { BaseAddress = new Uri(apiBaseUrl) };
 
 Console.WriteLine("=== HỆ THỐNG CHAT HỖ TRỢ TRỰC TUYẾN ===");
-Console.Write("Chọn vai trò (1 = Khách hàng, 2 = Nhân viên): ");
+Console.Write("Chọn chế độ (1 = Khách hàng, 2 = Nhân viên, 3 = Kiểm thử GraphQL): ");
 var roleChoice = Console.ReadLine()?.Trim();
+
+// --- CHẾ ĐỘ 3: KIỂM THỬ GRAPHQL (CHƯƠNG 4) ---
+if (roleChoice == "3")
+{
+    Console.WriteLine("\n--- KIỂM THỬ GRAPHQL (POST /graphql) ---");
+
+    // 1. Truy vấn ít trường cho màn hình danh sách
+    var listQuery = "{ conversations { id customerName status } }";
+    await SendGraphqlQueryAsync(http, "Truy vấn 1: Màn hình danh sách (chỉ lấy id, customerName, status)", listQuery);
+
+    // 2. Truy vấn đầy đủ trường cho màn hình giám sát (Dashboard)
+    var dashboardQuery = "{ conversations { id customerName agentName status messageCount } }";
+    await SendGraphqlQueryAsync(http, "Truy vấn 2: Màn hình giám sát (lấy thêm agentName, messageCount)", dashboardQuery);
+
+    // 3. Truy vấn trường không tồn tại trong schema để quan sát lỗi 400
+    var invalidQuery = "{ conversations { id secretToken } }";
+    await SendGraphqlQueryAsync(http, "Truy vấn 3: Yêu cầu trường ngoài hợp đồng (secretToken)", invalidQuery);
+
+    return;
+}
+
+// --- CHẾ ĐỘ 1 & 2: CHAT THỜI GIAN THỰC (REST + SIGNALR) ---
 var role = roleChoice == "2" ? "Agent" : "Customer";
 
 Console.Write($"Nhập tên của bạn ({role}): ");
@@ -21,7 +44,6 @@ Guid conversationId;
 
 if (role == "Customer")
 {
-    // Khách hàng tạo phiên mới qua REST API
     var res = await http.PostAsJsonAsync("/api/conversations", new CreateConversationRequest(userName));
     if (res.StatusCode != HttpStatusCode.Created)
     {
@@ -36,7 +58,6 @@ if (role == "Customer")
 }
 else
 {
-    // Nhân viên lấy danh sách phiên qua REST API để chọn tham gia
     var list = await http.GetFromJsonAsync<List<ConversationDto>>("/api/conversations") ?? [];
     var openList = list.Where(c => c.Status != "Closed").ToList();
 
@@ -62,13 +83,11 @@ else
     conversationId = openList[idx - 1].Id;
 }
 
-// 1. Tạo kết nối SignalR kèm cơ chế tự kết nối lại
 await using var connection = new HubConnectionBuilder()
     .WithUrl($"{apiBaseUrl}/hubs/chat")
     .WithAutomaticReconnect()
     .Build();
 
-// 2. Đăng ký các handler nhận sự kiện TRƯỚC khi StartAsync
 connection.On<MessageDto>("ReceiveMessage", msg =>
 {
     Console.WriteLine($"[{msg.SentAt.ToLocalTime():HH:mm:ss}] {msg.Sender}: {msg.Content}");
@@ -84,7 +103,6 @@ connection.On<Guid, string, string>("ConversationStatusChanged", (id, status, no
     Console.WriteLine($"[Trạng thái phiên -> {status}] {note}");
 });
 
-// 3. Xử lý vòng đời kết nối (Reconnecting, Reconnected, Closed)
 connection.Reconnecting += error =>
 {
     Console.WriteLine("[SignalR] Mất kết nối! Đang thử kết nối lại...");
@@ -105,7 +123,6 @@ connection.Closed += error =>
     return Task.CompletedTask;
 };
 
-// 4. Mở kết nối SignalR và tham gia vào Group của phiên chat
 await connection.StartAsync();
 Console.WriteLine("[SignalR] Đã kết nối tới Hub.");
 await connection.InvokeAsync("JoinConversation", conversationId, userName, role);
@@ -134,8 +151,24 @@ while (true)
     await connection.InvokeAsync("SendMessage", conversationId, $"{userName} ({role})", input);
 }
 
+static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)
+{
+    Console.WriteLine($"\n>> {title}");
+    Console.WriteLine($"   Query: {query}");
+
+    var response = await http.PostAsJsonAsync("/graphql", new GraphqlRequest(query));
+    var rawJson = await response.Content.ReadAsStringAsync();
+
+    using var doc = JsonDocument.Parse(rawJson);
+    var prettyJson = JsonSerializer.Serialize(doc.RootElement, new JsonSerializerOptions { WriteIndented = true });
+
+    Console.WriteLine($"   HTTP Status: {(int)response.StatusCode} {response.StatusCode}");
+    Console.WriteLine(prettyJson);
+}
+
 // --- DTOs ---
 public record ConversationDto(Guid Id, string CustomerName, string? AgentName, string Status, DateTimeOffset CreatedAt);
 public record MessageDto(Guid Id, Guid ConversationId, string Sender, string Content, DateTimeOffset SentAt);
 public record CreateConversationRequest(string CustomerName);
+public record GraphqlRequest(string? Query);
 public record ApiError(string Code, string Message);

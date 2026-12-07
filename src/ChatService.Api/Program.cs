@@ -1,16 +1,18 @@
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// 1. Đăng ký SignalR và kho lưu trữ tạm trong bộ nhớ
+// 1. Đăng ký SignalR, kho lưu trữ tạm và bộ thực thi GraphQL
 builder.Services.AddSignalR();
 builder.Services.AddSingleton<ChatStore>();
+builder.Services.AddSingleton<SimpleGraphqlExecutor>();
 
 var app = builder.Build();
 
 app.MapGet("/", () => Results.Ok(new { service = "ChatService.Api", status = "running" }));
 
-// --- CÁC REST API (QUẢN LÝ TÀI NGUYÊN) ---
+// --- CÁC REST API (QUẢN LÝ TÀI NGUYÊN CỐT LÕI) ---
 
 app.MapGet("/api/conversations", (ChatStore store) => Results.Ok(store.GetAllConversations()));
 
@@ -39,7 +41,6 @@ app.MapGet("/api/conversations/{id:guid}/messages", (Guid id, ChatStore store) =
     return Results.Ok(store.GetMessages(id));
 });
 
-// Kết hợp REST API với IHubContext để đẩy thông báo đóng phiên thời gian thực
 app.MapPost("/api/conversations/{id:guid}/close", async (Guid id, ChatStore store, IHubContext<ChatHub> hubContext) =>
 {
     var conv = store.GetConversation(id);
@@ -51,17 +52,90 @@ app.MapPost("/api/conversations/{id:guid}/close", async (Guid id, ChatStore stor
 
     var closedConv = store.UpdateStatus(id, "Closed")!;
 
-    // Đẩy sự kiện kết thúc phiên tới đúng group của phiên chat
     await hubContext.Clients.Group(ChatHub.GetGroupName(id))
         .SendAsync("ConversationStatusChanged", id, "Closed", "Phiên hỗ trợ đã kết thúc.");
 
     return Results.Ok(closedConv);
 });
 
+// --- GRAPHQL ENDPOINT (TRUY VẤN LINH HOẠT THEO TRƯỜNG) ---
+app.MapPost("/graphql", (GraphqlRequest request, SimpleGraphqlExecutor executor) =>
+{
+    var result = executor.Execute(request.Query);
+    return result.Success
+        ? Results.Ok(new { data = result.Data })
+        : Results.BadRequest(new { errors = result.Errors });
+});
+
 // 2. Ánh xạ SignalR Hub
 app.MapHub<ChatHub>("/hubs/chat");
 
 app.Run();
+
+// --- SIMPLE GRAPHQL EXECUTOR (CHƯƠNG 4) ---
+public class SimpleGraphqlExecutor(ChatStore store)
+{
+    private static readonly HashSet<string> SupportedFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "id", "customerName", "agentName", "status", "createdAt", "messageCount"
+    };
+
+    public (bool Success, object? Data, object? Errors) Execute(string? query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+        {
+            return (false, null, new[] { new { message = "Truy vấn GraphQL không được để trống." } });
+        }
+
+        // Phân tích cú pháp tối giản: tìm khối conversations { field1 field2 ... }
+        var match = Regex.Match(query, @"conversations\s*\{([^}]+)\}", RegexOptions.Singleline);
+        if (!match.Success)
+        {
+            return (false, null, new[] { new { message = "Cú pháp chưa hỗ trợ. Ví dụ hợp lệ: { conversations { id customerName status } }" } });
+        }
+
+        var requestedFields = match.Groups[1].Value
+            .Split([' ', '\r', '\n', '\t', ','], StringSplitOptions.RemoveEmptyEntries)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (requestedFields.Count == 0)
+        {
+            return (false, null, new[] { new { message = "Phải chọn ít nhất một trường dữ liệu." } });
+        }
+
+        // Kiểm tra hợp đồng schema: từ chối nếu client yêu cầu trường không tồn tại
+        var invalidFields = requestedFields.Where(f => !SupportedFields.Contains(f)).ToList();
+        if (invalidFields.Count > 0)
+        {
+            return (false, null, new[] { new { message = $"Trường không được hỗ trợ trong schema: {string.Join(", ", invalidFields)}" } });
+        }
+
+        // Resolver định hình JSON theo đúng các trường được yêu cầu (Field Selection)
+        var conversations = store.GetAllConversations();
+        var shapedList = conversations.Select(conv =>
+        {
+            var item = new Dictionary<string, object?>();
+            foreach (var field in requestedFields)
+            {
+                var key = SupportedFields.First(sf => sf.Equals(field, StringComparison.OrdinalIgnoreCase));
+                item[key] = key switch
+                {
+                    "id" => conv.Id,
+                    "customerName" => conv.CustomerName,
+                    "agentName" => conv.AgentName,
+                    "status" => conv.Status,
+                    "createdAt" => conv.CreatedAt,
+                    "messageCount" => store.GetMessages(conv.Id).Count,
+                    _ => null
+                };
+            }
+            return item;
+        }).ToList();
+
+        return (true, new { conversations = shapedList }, null);
+    }
+}
 
 // --- SIGNALR HUB ---
 public class ChatHub(ChatStore store) : Hub
@@ -80,7 +154,6 @@ public class ChatHub(ChatStore store) : Hub
         await base.OnDisconnectedAsync(exception);
     }
 
-    // Tham gia nhóm theo từng phiên chat
     public async Task JoinConversation(Guid conversationId, string participantName, string role)
     {
         var conv = store.GetConversation(conversationId);
@@ -96,7 +169,6 @@ public class ChatHub(ChatStore store) : Hub
         await Clients.Group(groupName)
             .SendAsync("SystemMessage", $"[{role}] {participantName} đã tham gia phiên chat.");
 
-        // Nếu Nhân viên (Agent) tham gia phiên đang Waiting -> chuyển trạng thái sang Active
         if (role.Equals("Agent", StringComparison.OrdinalIgnoreCase) && conv.Status == "Waiting")
         {
             store.UpdateStatus(conversationId, "Active", participantName);
@@ -105,7 +177,6 @@ public class ChatHub(ChatStore store) : Hub
         }
     }
 
-    // Gửi và nhận tin nhắn thời gian thực trong nhóm
     public async Task SendMessage(Guid conversationId, string sender, string content)
     {
         var conv = store.GetConversation(conversationId);
@@ -180,4 +251,5 @@ public class ChatStore
 public record ConversationDto(Guid Id, string CustomerName, string? AgentName, string Status, DateTimeOffset CreatedAt);
 public record MessageDto(Guid Id, Guid ConversationId, string Sender, string Content, DateTimeOffset SentAt);
 public record CreateConversationRequest(string CustomerName);
+public record GraphqlRequest(string? Query);
 public record ApiError(string Code, string Message);
