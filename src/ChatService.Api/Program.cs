@@ -1,4 +1,7 @@
 using System.Text.RegularExpressions;
+using ChatSupportSystem.Grpc;
+using Grpc.Core;
+using Grpc.Net.Client;
 using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -7,6 +10,11 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddSignalR();
 builder.Services.AddSingleton<ChatStore>();
 builder.Services.AddSingleton<SimpleGraphqlExecutor>();
+
+// 2. Đăng ký gRPC Channel (tái sử dụng channel HTTP/2) và gRPC Client nội bộ
+var grpcAddress = builder.Configuration["GrpcServices:RoutingUrl"] ?? "http://localhost:5201";
+builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(grpcAddress));
+builder.Services.AddSingleton(sp => new SupportRouting.SupportRoutingClient(sp.GetRequiredService<GrpcChannel>()));
 
 var app = builder.Build();
 
@@ -24,12 +32,38 @@ app.MapGet("/api/conversations/{id:guid}", (Guid id, ChatStore store) =>
         : Results.Ok(conv);
 });
 
-app.MapPost("/api/conversations", (CreateConversationRequest request, ChatStore store) =>
+// Kết hợp REST + gRPC nội bộ: Tạo phiên mới và gọi gRPC để phân công nhân viên
+app.MapPost("/api/conversations", async (
+    CreateConversationRequest request,
+    ChatStore store,
+    SupportRouting.SupportRoutingClient routingClient,
+    CancellationToken cancellationToken) =>
 {
     if (string.IsNullOrWhiteSpace(request.CustomerName))
         return Results.BadRequest(new ApiError("INVALID_DATA", "Tên khách hàng không được để trống."));
 
     var newConv = store.CreateConversation(request.CustomerName.Trim());
+
+    try
+    {
+        var grpcReply = await routingClient.AssignAgentAsync(
+            new AssignAgentRequest
+            {
+                ConversationId = newConv.Id.ToString(),
+                CustomerName = newConv.CustomerName
+            },
+            deadline: DateTime.UtcNow.AddSeconds(3),
+            cancellationToken: cancellationToken);
+
+        newConv = store.UpdateStatus(newConv.Id, "Active", grpcReply.AssignedAgent)!;
+        store.AddMessage(newConv.Id, $"Hệ thống ({grpcReply.Priority})", grpcReply.AutoGreeting);
+        Console.WriteLine($"[REST -> gRPC] Phân công thành công: {grpcReply.AssignedAgent}");
+    }
+    catch (RpcException ex)
+    {
+        Console.WriteLine($"[Cảnh báo gRPC] Không thể gọi SupportRouting ({ex.StatusCode}): {ex.Status.Detail}. Phiên giữ trạng thái Waiting.");
+    }
+
     return Results.Created($"/api/conversations/{newConv.Id}", newConv);
 });
 
@@ -58,7 +92,7 @@ app.MapPost("/api/conversations/{id:guid}/close", async (Guid id, ChatStore stor
     return Results.Ok(closedConv);
 });
 
-// --- GRAPHQL ENDPOINT (TRUY VẤN LINH HOẠT THEO TRƯỜNG) ---
+// --- GRAPHQL ENDPOINT ---
 app.MapPost("/graphql", (GraphqlRequest request, SimpleGraphqlExecutor executor) =>
 {
     var result = executor.Execute(request.Query);
@@ -67,12 +101,12 @@ app.MapPost("/graphql", (GraphqlRequest request, SimpleGraphqlExecutor executor)
         : Results.BadRequest(new { errors = result.Errors });
 });
 
-// 2. Ánh xạ SignalR Hub
+// --- SIGNALR HUB ---
 app.MapHub<ChatHub>("/hubs/chat");
 
 app.Run();
 
-// --- SIMPLE GRAPHQL EXECUTOR (CHƯƠNG 4) ---
+// --- SIMPLE GRAPHQL EXECUTOR ---
 public class SimpleGraphqlExecutor(ChatStore store)
 {
     private static readonly HashSet<string> SupportedFields = new(StringComparer.OrdinalIgnoreCase)
@@ -83,16 +117,11 @@ public class SimpleGraphqlExecutor(ChatStore store)
     public (bool Success, object? Data, object? Errors) Execute(string? query)
     {
         if (string.IsNullOrWhiteSpace(query))
-        {
             return (false, null, new[] { new { message = "Truy vấn GraphQL không được để trống." } });
-        }
 
-        // Phân tích cú pháp tối giản: tìm khối conversations { field1 field2 ... }
         var match = Regex.Match(query, @"conversations\s*\{([^}]+)\}", RegexOptions.Singleline);
         if (!match.Success)
-        {
             return (false, null, new[] { new { message = "Cú pháp chưa hỗ trợ. Ví dụ hợp lệ: { conversations { id customerName status } }" } });
-        }
 
         var requestedFields = match.Groups[1].Value
             .Split([' ', '\r', '\n', '\t', ','], StringSplitOptions.RemoveEmptyEntries)
@@ -100,18 +129,12 @@ public class SimpleGraphqlExecutor(ChatStore store)
             .ToList();
 
         if (requestedFields.Count == 0)
-        {
             return (false, null, new[] { new { message = "Phải chọn ít nhất một trường dữ liệu." } });
-        }
 
-        // Kiểm tra hợp đồng schema: từ chối nếu client yêu cầu trường không tồn tại
         var invalidFields = requestedFields.Where(f => !SupportedFields.Contains(f)).ToList();
         if (invalidFields.Count > 0)
-        {
             return (false, null, new[] { new { message = $"Trường không được hỗ trợ trong schema: {string.Join(", ", invalidFields)}" } });
-        }
 
-        // Resolver định hình JSON theo đúng các trường được yêu cầu (Field Selection)
         var conversations = store.GetAllConversations();
         var shapedList = conversations.Select(conv =>
         {
@@ -192,7 +215,7 @@ public class ChatHub(ChatStore store) : Hub
     }
 }
 
-// --- KHO DỮ LIỆU TẠM TRONG BỘ NHỚ (THREAD-SAFE) ---
+// --- KHO DỮ LIỆU TẠM TRONG BỘ NHỚ ---
 public class ChatStore
 {
     private readonly object _lock = new();

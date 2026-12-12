@@ -1,0 +1,20 @@
+syntax = "proto3";
+
+option csharp_namespace = "ChatSupportSystem.Grpc";
+
+package chatsupport.routing;
+
+service SupportRouting {
+  rpc AssignAgent (AssignAgentRequest) returns (AssignAgentReply);
+}
+
+message AssignAgentRequest {
+  string conversation_id = 1;
+  string customer_name = 2;
+}
+
+message AssignAgentReply {
+  string assigned_agent = 1;
+  string priority = 2;
+  string auto_greeting = 3;
+}

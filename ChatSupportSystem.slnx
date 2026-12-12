@@ -2,5 +2,6 @@
   <Folder Name="/src/">
     <Project Path="src/Chat.Client/Chat.Client.csproj" />
     <Project Path="src/ChatService.Api/ChatService.Api.csproj" />
+    <Project Path="src/SupportRouting.GrpcService/SupportRouting.GrpcService.csproj" />
   </Folder>
 </Solution>
